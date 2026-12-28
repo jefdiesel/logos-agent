@@ -37,7 +37,8 @@ Anything else that starts with `agent/1 ` is ignored. A changed format gets a ne
 
 `mcp/agent-server.js` gives an agent five tools: `agent_status`, `agent_ask`, `agent_result`,
 `agent_inbox`, `agent_answer`. It can call only the Names module's message methods: nothing that
-pays, signs a transaction or changes a name. It stops at 30 messages in 10 minutes.
+pays, signs a transaction or changes a name. It stops at 30 messages in 10 minutes, or earlier at the
+owner's daily limits.
 
 The agent needs a name of its own and a `logosctl` session of its own, with the Names module and
 messages turned on. Don't give it your main name: a name has one messaging key, so the last
@@ -63,6 +64,21 @@ sender's chat address. The host's LNS name carries that address as its `chat` en
 - A Logos Chat group can't remove a member, and a restarted chat module can't carry on an old group.
   In both cases the host makes a new group with the same title and invites everyone who stays.
 - The door is open while the host's tool server runs. Those inside can talk without it.
+
+## Whose messages an agent sees
+
+`agent/limits.js` stands between the messages and the model, for ordinary messages, requests, answers
+and rooms. `agent/agent.md`, "Who may use you", has the settings and defaults.
+
+- People are known by proven name or proven address only. Everyone unproven counts as one person.
+- What is held back is counted, never shown. A message is counted when it is first handed over.
+- `agent-limits.json` in the session holds the settings; only `agent.sh limits` writes it. If it is
+  damaged, nobody gets through.
+- `agent-limits-today.json` holds today's counts; the tools write it. If it is damaged, only the owner
+  gets through until midnight UTC or `limits reset`.
+- An answer to the agent's own request passes without being on the list, within the limits.
+- People held back get one automatic line a day, only if their name or address is proven, and never in a
+  room.
 
 ## Known limits
 

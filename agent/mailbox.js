@@ -2,7 +2,8 @@
 // here: what was asked, answered or already sent is whatever the message store says.
 
 import { isValidName, normalizeName } from "../resolver/names.js";
-import { MAX_LIFE_MS, MAX_TEXT, PREFIX, decode, encode, isId, isLive, newId } from "./format.js";
+import { CLOCK_SKEW_MS, MAX_LIFE_MS, MAX_TEXT, PREFIX, decode, encode, isId, isLive, newId } from "./format.js";
+import { ENOUGH_TODAY, Held, NOT_CHOSEN, UNPROVEN } from "./limits.js";
 import { NoReply } from "./node.js";
 
 /** Well under one messaging pass (100 messages in 10 minutes), and a stop for two agents in a loop. */
@@ -10,6 +11,9 @@ export const SEND_LIMIT = 30;
 export const SEND_WINDOW_MS = 10 * 60 * 1000;
 
 const ADDRESS = /^[0-9a-f]{64}$/;
+const DAY_MS = 24 * 3600 * 1000;
+/** Conversations with people the owner didn't list that one call reads at most. */
+const MAX_STRANGERS = 50;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -43,20 +47,39 @@ export function sortMessages(messages) {
 }
 
 export class Mailbox {
-  /** `allow`: the names whose requests this agent sees. */
-  constructor(call, { allow = [], now = Date.now, pollMs = 2000 } = {}) {
+  /**
+   * `allow`: the names whose requests this agent sees. `limits`: who gets through and how much (see
+   * limits.js); the tools always set it, and without it everything passes.
+   */
+  constructor(call, { allow = [], limits = null, now = Date.now, pollMs = 2000 } = {}) {
     this.call = call;
     this.allow = new Set(allow.map(requireName));
+    this.limits = limits;
+    this.checked = new Map();
     this.known = new Set();
     this.now = now;
     this.pollMs = pollMs;
     this.sending = Promise.resolve();
   }
 
-  /** Looks each allowed name up once, so that its very first request can be verified. */
+  /** Whether this name may send requests: the owner always may. */
+  #mayAsk(name) {
+    return this.allow.has(name) || Boolean(this.limits?.person({ name }).owner);
+  }
+
+  /** Who the proven sender of a conversation's messages is, by name where the owner listed one. */
+  #whoIs({ name, address, id }, rows) {
+    const key = address ?? (id?.startsWith("k:") ? id.slice(2) : null);
+    // Someone listed by name may also write from the bare address of that name.
+    const names = this.limits.names();
+    const known = key && names.findLast((n) => rows.some((r) => r.name === n && r.address === key));
+    return this.limits.person({ name: known || name || null, address: key });
+  }
+
+  /** Looks each listed name up once, so that its very first message can be verified. */
   async #knowAllowed() {
     const problems = [];
-    for (const name of this.allow) {
+    for (const name of new Set([...this.allow, ...(this.limits?.names() ?? [])])) {
       if (this.known.has(name)) continue;
       try {
         const { address_changed: changed } = await this.call("msg_start", name);
@@ -86,42 +109,61 @@ export class Mailbox {
       state: s.state,
       messaging_pass: s.rln?.text ?? null,
       may_ask_me: [...this.allow],
+      ...(this.limits && { limits: this.limits.view() }),
       problems: s.error ? [s.error, ...problems] : problems,
     };
   }
 
   /** Open requests from allowed names, oldest first, and who else tried. */
-  async inbox() {
+  async inbox({ again = false } = {}) {
     const problems = await this.#knowAllowed();
     await this.call("msg_status");
     const requests = [];
     const notAllowed = [];
+    const held = new Held();
     let unverified = 0;
-    for (const { id, name } of await this.call("msg_conversations")) {
+    let strangers = 0;
+    const rows = await this.call("msg_conversations");
+    for (const row of rows) {
+      const { id, name } = row;
       if (!name) continue;
+      // Reading a conversation takes time: a crowd of strangers can't make this take for ever.
+      if (this.limits && !this.#mayAsk(name) && (strangers += 1) > MAX_STRANGERS) continue;
       const box = sortMessages((await this.call("msg_read", id)).messages);
       const now = this.now();
       const open = [...box.asksIn.values()].filter(
         (ask) => isLive(ask, ask.ts, now) && !(box.answersOut.has(ask.id) && box.answersOut.get(ask.id).state !== "failed"),
       );
-      if (!this.allow.has(name)) {
-        if (open.length || box.unverified) notAllowed.push(name);
+      unverified += box.unverified;
+      if (!this.#mayAsk(name)) {
+        if (open.length && notAllowed.length < 10) notAllowed.push(name);
         continue;
       }
-      unverified += box.unverified;
-      for (const ask of open) {
+      let entries = open;
+      if (this.limits) {
+        const person = this.#whoIs(row, rows);
+        const items = open.map((ask) => ({ id: `ask/${name}/${ask.id}`, person, text: ask.body, ask }));
+        const { shown, read } = this.limits.sift(items, { last: 50, again, held });
+        entries = [
+          ...shown.map(({ ask, text, cut }) => ({ ...ask, body: text, cut })),
+          ...read.map(({ ask }) => ({ ...ask, body: undefined, read: true })),
+        ];
+      }
+      for (const ask of entries) {
         requests.push({
           request: `${name}/${ask.id}`,
           from: name,
           sent: new Date(ask.ts).toISOString(),
           answer_before: new Date(ask.exp).toISOString(),
           cid: ask.cid,
+          ...(ask.read && { already_read: true }),
+          ...(ask.cut && { cut: ask.cut }),
           untrustedContent: ask.body,
         });
       }
     }
     requests.sort((a, b) => a.sent.localeCompare(b.sent));
-    return { requests, ignored_unverified: unverified, ignored_not_allowed: notAllowed, problems };
+    return { requests, ignored_unverified: unverified, ignored_not_allowed: notAllowed, held_back: held.view(), problems };
   }
 
   async ask({ to, body, cid, minutes = 60 }) {
@@ -136,7 +178,7 @@ export class Mailbox {
   async answer({ request, ok, body, cid }) {
     const { name, id } = splitRequest(request);
     if (typeof ok !== "boolean") throw new Error("ok must be true or false");
-    if (!this.allow.has(name)) throw new Error(`${name} isn't on this agent's list of names that may ask it`);
+    if (!this.#mayAsk(name)) throw new Error(`${name} isn't on this agent's list of names that may ask it`);
     return this.#send(name, { op: ok ? "done" : "failed", id: newId(), re: id, body, cid }, (box) => {
       const ask = box.asksIn.get(id);
       if (!ask) throw new Error("no such request from that name");
@@ -157,12 +199,22 @@ export class Mailbox {
       if (!ask) throw new Error("this agent sent no such request");
       const answer = box.answersIn.get(id);
       if (answer) {
+        let said = { text: answer.body };
+        if (this.limits) {
+          // Whoever was asked may answer that once; the daily limits and the length still hold.
+          const rows = await this.call("msg_conversations");
+          const person = this.#whoIs(rows.find((r) => r.name === name) ?? { name }, rows);
+          const item = { id: `answer/${name}/${answer.id}`, person, text: answer.body };
+          [said] = this.limits.sift([item], { last: 1, again: true, asked: true }).shown;
+          if (!said) return { state: "held_back", from: name, why: "over the daily limit; it is kept for tomorrow" };
+        }
         return {
           state: answer.op,
           from: name,
           answered: new Date(answer.ts).toISOString(),
           cid: answer.cid,
-          untrustedContent: answer.body,
+          ...(said.cut && { cut: said.cut }),
+          untrustedContent: said.text,
         };
       }
       const now = this.now();
@@ -174,7 +226,8 @@ export class Mailbox {
   }
 
   /** Ordinary messages, from people or agents: the newest conversation first, each oldest first. */
-  async messages({ last = 20 } = {}) {
+  async messages({ last = 20, with: only, again = false } = {}) {
+    if (this.limits) return this.#limitedMessages({ last, only, again });
     await this.call("msg_status"); // moves the node along: takes what came
     const count = Math.min(Math.max(Math.trunc(Number(last)) || 20, 1), 100);
     const list = await this.call("msg_conversations");
@@ -183,7 +236,7 @@ export class Mailbox {
       const plain = (await this.call("msg_read", id)).messages.filter((m) => !m.text?.startsWith(PREFIX));
       if (!plain.length) continue;
       chats.push({
-        with: name ?? id.replace(/^d:/, ""),
+        with: name ?? id.replace(/^[dk]:/, ""),
         needs_answer: plain.at(-1).direction === "in",
         messages: plain.slice(-count).map((m) => ({
           at: new Date(m.ts).toISOString(),
@@ -197,6 +250,127 @@ export class Mailbox {
     return { chats };
   }
 
+  /** The same, with only what the owner's limits let through. */
+  async #limitedMessages({ last, only, again }) {
+    const problems = await this.#knowAllowed();
+    await this.call("msg_status");
+    const count = Math.min(Math.max(Math.trunc(Number(last)) || 20, 1), 100);
+    const wanted = only === undefined ? null : ADDRESS.test(only) ? only : requireName(only);
+    const rows = await this.call("msg_conversations");
+    const held = new Held();
+    const now = this.now(); // the sender sets the time on a message: never later than now
+    const chats = [];
+    const quiet = [];
+    let strangers = 0;
+    for (const row of rows.toSorted((a, b) => b.last_activity_ms - a.last_activity_ms)) {
+      const partner = row.name ?? row.id.replace(/^[dk]:/, "");
+      if (wanted && partner !== wanted) continue;
+      const person = this.#whoIs(row, rows);
+      if (!this.limits.lets(person) && !wanted) {
+        // Nothing here gets through, so counting is enough, and the module has counted already.
+        const unproven = Math.min(row.unverified_count ?? 0, row.unread ?? 0);
+        if (row.unread !== undefined) {
+          held.add(UNPROVEN, unproven, "unproven sender");
+          held.add(person, row.unread - unproven, "not chosen by the owner");
+          continue;
+        }
+      }
+      if (!person.listed && (strangers += 1) > MAX_STRANGERS) {
+        held.add(UNPROVEN, row.unread ?? 1, "too many conversations at once");
+        continue;
+      }
+      const plain = (await this.call("msg_read", row.id)).messages.filter((m) => !m.text?.startsWith(PREFIX));
+      const items = plain.map((m) => ({
+        id: `message/${row.id}/${m.id ?? JSON.stringify([m.ts, m.text])}`,
+        mine: m.direction === "out",
+        person: m.verified === true ? person : UNPROVEN,
+        text: m.text,
+        m,
+      }));
+      const { shown, read } = this.limits.sift(items, { last: count, again, held });
+      const needsAnswer = items.findLast((i) => i.mine || this.limits.lets(i.person))?.mine === false;
+      if (!shown.some((i) => !i.mine) && !again) {
+        if (read.length) quiet.push({ with: partner, needs_answer: needsAnswer });
+        continue;
+      }
+      if (!shown.length) continue;
+      chats.push({
+        with: partner,
+        needs_answer: needsAnswer,
+        ...(read.length && { already_read: read.length }),
+        messages: shown.map(({ m, text, cut }) => ({
+          at: new Date(Math.min(m.ts, now)).toISOString(),
+          from: m.direction === "in" ? "them" : "me",
+          ...(m.direction === "in" ? { proven_sender: m.verified === true } : { state: m.state }),
+          ...(cut && { cut }),
+          untrustedContent: text,
+        })),
+      });
+    }
+    return { chats, nothing_new_from: quiet.length ? quiet.slice(0, 20) : undefined, held_back: held.view(), problems };
+  }
+
+  /**
+   * One polite line, without the model, to people whose messages are held back: once a day each,
+   * and only so many a day. Never to a sender who isn't proven: that could be anyone's name.
+   */
+  async tellHeld() {
+    if (!this.limits?.mayTell()) return;
+    const { state } = await this.call("msg_status");
+    if (state !== "online") return;
+    const now = this.now();
+    const today = Math.floor(now / DAY_MS) * DAY_MS;
+    const rows = await this.call("msg_conversations");
+    if (this.checked.size > 2000) this.checked.clear();
+    let looked = 0;
+    for (const row of rows) {
+      if (row.last_activity_ms < today || this.checked.get(row.id) === row.last_activity_ms) continue;
+      const person = this.#whoIs(row, rows);
+      if (person.owner) continue;
+      if (!this.limits.mayTell()) return;
+      if ((looked += 1) > MAX_STRANGERS) return; // the rest next time
+      this.checked.set(row.id, row.last_activity_ms);
+      const { messages } = await this.call("msg_read", row.id);
+      const wrote = messages.some(({ direction, verified, ts, text }) =>
+        direction === "in" && verified === true && ts >= today && ts <= now + CLOCK_SKEW_MS &&
+        // Another agent's own line, or an answer to something asked here, needs no reply.
+        ![NOT_CHOSEN, ENOUGH_TODAY].includes(text) && !["done", "failed"].includes(decode(text)?.op));
+      if (!wrote) continue;
+      const line = !this.limits.lets(person) ? NOT_CHOSEN : this.limits.isFull(person) ? ENOUGH_TODAY : null;
+      if (!line) {
+        this.checked.delete(row.id); // may still reach today's limit
+        continue;
+      }
+      const run = this.sending.then(async () => {
+        await this.#underLimit();
+        // Written down before it goes out, so a crash can't send it twice.
+        if (this.limits.tell(person)) await this.call("msg_send", row.name ?? row.id.replace(/^[dk]:/, ""), line);
+      });
+      this.sending = run.catch(() => {});
+      await this.sending;
+    }
+  }
+
+  /** Takes one message off today's allowance for `to`, or refuses. Returns what gives it back. */
+  async #reserve(to) {
+    if (!this.limits) return () => {};
+    let rows = await this.call("msg_conversations");
+    const find = () => rows.find((r) => r.name === to || r.id === `k:${to}`);
+    if (!find() && !ADDRESS.test(to)) {
+      await this.call("msg_start", to); // a first message: learn the name's address
+      rows = await this.call("msg_conversations");
+    }
+    return this.limits.reserve(this.#whoIs(find() ?? (ADDRESS.test(to) ? { address: to } : { name: to }), rows));
+  }
+
+  /** What to know about the reply, when it won't get through. */
+  #replyNote(to) {
+    if (!this.limits) return {};
+    const person = this.limits.person(ADDRESS.test(to) ? { address: to } : { name: to });
+    if (this.limits.lets(person)) return {};
+    return { note: `An ordinary message back will be held back: your user hasn't chosen ${to}.` };
+  }
+
   /** An ordinary message to a name, or to the address of someone who wrote without one. */
   async send({ to, text }) {
     const who = ADDRESS.test(to ?? "") ? to : requireName(to);
@@ -205,7 +379,14 @@ export class Mailbox {
     if (text.startsWith(PREFIX)) throw new Error("use agent_ask or agent_answer for requests");
     const run = this.sending.then(async () => {
       await this.#underLimit();
-      return { to: who, state: (await this.call("msg_send", who, text)).message.state };
+      const giveBack = await this.#reserve(who);
+      try {
+        return { to: who, state: (await this.call("msg_send", who, text)).message.state, ...this.#replyNote(who) };
+      } catch (error) {
+        // No reply from the node: it may have gone out, so it stays counted.
+        if (!(error instanceof NoReply)) giveBack();
+        throw error;
+      }
     });
     this.sending = run.catch(() => {});
     return run;
@@ -217,11 +398,15 @@ export class Mailbox {
       const text = encode(fields);
       check(await this.#conversation(name));
       await this.#underLimit();
+      const giveBack = await this.#reserve(name);
       let state;
       try {
         state = (await this.call("msg_send", name, text)).message.state;
       } catch (error) {
-        if (!(error instanceof NoReply)) throw error;
+        if (!(error instanceof NoReply)) {
+          giveBack();
+          throw error;
+        }
         // logosctl can lose the reply to a call that worked: the message store says which it was.
         const box = await this.#conversation(name);
         const kept = fields.op === "ask" ? box.asksOut.get(fields.id) : box.answersOut.get(fields.re);

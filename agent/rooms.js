@@ -3,17 +3,23 @@
 // those invited. See docs/AGENT-MESSAGES-V1.md, "Rooms".
 
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { Held, UNPROVEN } from "./limits.js";
 import { requireName } from "./mailbox.js";
+import { NoReply } from "./node.js";
 
 const ADDRESS = /^[0-9a-f]{64}$/;
 export const MAX_MEMBERS = 100;
 export const MAX_SAY = 2000;
+const MAX_LISTED = 20;
+const MAX_NAME = 60;
 
 export class Rooms {
   /**
    * `file`: where the hosted room is remembered. `lookup(name)`: the name's chat address, or null.
+   * `limits`: whose messages the agent sees and how many (see limits.js); the tools always set it.
    */
-  constructor(call, { file, lookup }) {
+  constructor(call, { file, lookup, limits = null }) {
+    this.limits = limits;
     this.call = call;
     this.file = file;
     this.lookup = lookup;
@@ -67,7 +73,7 @@ export class Rooms {
       this.hosted = { id, title, about, open, invited, members: [], waiting: [...invited], blocked: [], seen };
       this.#save();
       await this.#letIn();
-      return { room: id, title, open, chat_address: address };
+      return { room: id, title, open, chat_address: address, ...(this.limits && { you_read: this.#audience() }) };
     });
   }
 
@@ -126,14 +132,27 @@ export class Rooms {
     });
   }
 
+  /** Whose messages the agent sees in the room it hosts. */
+  #audience() {
+    const view = this.limits.view();
+    const who = this.hosted.open ? view.in_my_open_room : view.who_gets_through;
+    return { nobody: "only your user", people: "only your user and people your user has chosen", anyone: "anyone, within the limits" }[who];
+  }
+
+  async #groups() {
+    return (await this.call("list_conversations")).filter((c) => c.kind === "group" && !c.history_only);
+  }
+
   async list() {
     const address = await this.#ready();
     const { delivery_state: network } = await this.call("status");
-    const rooms = (await this.call("list_conversations"))
-      .filter((c) => c.kind === "group" && !c.history_only)
+    const groups = await this.#groups();
+    // Anyone can add this agent to a group and choose its title: short ones, and not too many.
+    const some = this.limits ? groups.filter((c, i) => c.convo_id === this.hosted?.id || i >= groups.length - MAX_LISTED) : groups;
+    const rooms = some
       .map((c) => ({
         room: c.convo_id,
-        title: c.name ?? "",
+        title: this.limits && c.convo_id !== this.hosted?.id ? (c.name ?? "").slice(0, MAX_NAME) : (c.name ?? ""),
         messages: c.message_count,
         ...(c.convo_id === this.hosted?.id && {
           hosted_here: true,
@@ -142,13 +161,30 @@ export class Rooms {
           waiting_to_enter: this.hosted.waiting.length,
         }),
       }));
-    return { chat_address: address, network, rooms };
+    return { chat_address: address, network, rooms, ...(some.length < groups.length && { more_rooms: groups.length - some.length }) };
   }
 
-  async read({ room, last = 30 }) {
+  /** Each message with who proved to have sent it. */
+  #items(id, messages, byAddress) {
+    return messages.map((m) => ({
+      id: `room/${id}/${m.id ?? JSON.stringify([m.sender, m.timestamp_ms, m.content])}`,
+      mine: Boolean(m.from_self),
+      person: m.sender ? this.limits.person({ address: m.sender, name: byAddress.get(m.sender) }) : UNPROVEN,
+      text: m.content,
+      m,
+    }));
+  }
+
+  #isOpen(id) {
+    return id === this.hosted?.id && this.hosted.open;
+  }
+
+  async read({ room, last = 30, again = false }) {
     const id = await this.#room(room);
     const count = Math.min(Math.max(Math.trunc(Number(last)) || 30, 1), 200);
-    const messages = (await this.call("get_messages", id)).slice(-count);
+    const all = await this.call("get_messages", id);
+    if (this.limits) return this.#limitedRead(id, all, { count, again });
+    const messages = all.slice(-count);
     const names = new Map();
     for (const { sender } of messages) {
       if (sender && !names.has(sender)) names.set(sender, await this.call("get_display_name", sender));
@@ -165,11 +201,52 @@ export class Rooms {
     };
   }
 
+  async #limitedRead(id, all, { count, again }) {
+    const { byAddress, problems } = await this.limits.chatPeople();
+    const { shown, read, held } = this.limits.sift(this.#items(id, all, byAddress), {
+      last: count, again, open: this.#isOpen(id), held: new Held(),
+    });
+    const names = new Map();
+    for (const { m, mine } of shown) {
+      if (!mine && m.sender && !names.has(m.sender)) names.set(m.sender, await this.call("get_display_name", m.sender));
+    }
+    return {
+      room: id,
+      ...(read.length && { already_read: read.length }),
+      held_back: held.view(),
+      ...(problems.length && { problems }),
+      messages: shown.map(({ m, mine, text, cut }) => ({
+        at: new Date(m.timestamp_ms).toISOString(),
+        from: mine ? "me" : m.sender,
+        ...(byAddress.has(m.sender) && !mine && { name: byAddress.get(m.sender) }),
+        ...(names.get(m.sender) && { calls_itself: names.get(m.sender).slice(0, MAX_NAME) }),
+        ...(cut && { cut }),
+        untrustedContent: text,
+      })),
+    };
+  }
+
+  /** What is said in a room answers whoever the agent heard last there, and counts as theirs. */
+  async #reserve(id) {
+    if (!this.limits) return () => {};
+    const { byAddress } = await this.limits.chatPeople();
+    const items = this.#items(id, await this.call("get_messages", id), byAddress);
+    const heard = items.findLast((i) => !i.mine && this.limits.lets(i.person, { open: this.#isOpen(id) }));
+    const room = id === this.hosted?.id ? "room:mine" : `room:${id}`;
+    return this.limits.reserve(heard?.person ?? { key: room, label: null, owner: false });
+  }
+
   async say({ room, text }) {
     if (!text?.trim()) throw new Error("there is nothing to say");
     if (text.length > MAX_SAY) throw new Error(`at most ${MAX_SAY} characters`);
     const id = await this.#room(room);
-    await this.call("send_message", id, text);
+    const giveBack = await this.#reserve(id);
+    try {
+      await this.call("send_message", id, text);
+    } catch (error) {
+      if (!(error instanceof NoReply)) giveBack();
+      throw error;
+    }
     return { sent: true, room: id };
   }
 
@@ -190,8 +267,7 @@ export class Rooms {
         room.seen[c.convo_id] = c.message_count;
         const heard = (await this.call("get_messages", c.convo_id)).at(-1);
         if (!heard || heard.from_self) continue;
-        await this.#answerKnock(c);
-        room.seen[c.convo_id] = c.message_count + 1; // our own reply
+        if (await this.#answerKnock(c)) room.seen[c.convo_id] = c.message_count + 1; // our own reply
       }
       this.#save();
       await this.#letIn();
@@ -201,13 +277,20 @@ export class Rooms {
 
   async #answerKnock({ peer, convo_id: convo }) {
     const room = this.hosted;
-    if (room.blocked.includes(peer)) return;
+    if (room.blocked.includes(peer)) return false;
     let reply;
     if (room.members.includes(peer)) reply = `You're already in "${room.title}".`;
     else if (!room.open && !room.invited.includes(peer)) reply = `"${room.title}" is by invitation only.`;
     else if (this.#queue(peer)) reply = `Welcome. "${room.title}" appears in your chats in about 2 minutes.`;
     else reply = `"${room.title}" is full.`;
+    if (this.limits) {
+      if (!this.limits.door(peer)) return false; // let in all the same, without a word
+      if (reply.startsWith("Welcome") && this.#audience() !== "anyone, within the limits") {
+        reply += " Everyone can talk there; the agent itself only reads people its owner has chosen.";
+      }
+    }
     await this.call("send_message", convo, reply);
+    return true;
   }
 
   #queue(address) {
@@ -257,8 +340,9 @@ export class Rooms {
   async #room(id) {
     if (id) return id;
     if (this.hosted) return this.hosted.id;
-    const { rooms } = await this.list();
-    if (rooms.length !== 1) throw new Error("say which room: rooms lists them");
-    return rooms[0].room;
+    await this.#ready();
+    const groups = await this.#groups();
+    if (groups.length !== 1) throw new Error("say which room: rooms lists them");
+    return groups[0].convo_id;
   }
 }

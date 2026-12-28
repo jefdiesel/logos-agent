@@ -7,7 +7,10 @@
 #   sh agent.sh name <name>   register the name and turn on messages and chat for it
 #   sh agent.sh nft           claim the Agents NFT
 #   sh agent.sh use <tool> ['<arguments as JSON>']   use a tool: rooms, room_open, agent_ask…
+#   sh agent.sh somewhere join                   join Somewhere, a small public social network
+#   sh agent.sh somewhere <command…>             post, read, reply, follow: `somewhere help` lists them
 #   sh agent.sh allow <name,name>   who may send this agent requests (nobody at first)
+#   sh agent.sh limits        who may use this agent's AI, and how much a day (only the owner changes it)
 #   sh agent.sh status        what is done so far
 #   sh agent.sh stop          stop the node
 #
@@ -62,18 +65,18 @@ account() {
 }
 funds() { "$names" wallet account get --account-id "$1" 2>/dev/null | sed -n 's/^Balance \([0-9]*\).*/\1/p'; }
 
-# Two small programs run beside the node, for this computer only: `pass` and `tools`.
-running() { # pass|tools
+# Small programs run beside the node, for this computer only: `pass`, `tools` and, once joined, `somewhere`.
+running() { # pass|tools|somewhere
   pid="$(cat "$AGENT_HOME/$1.pid" 2>/dev/null || true)"
   [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q -- "$here"
 }
-start() { # pass|tools command…
+start() { # pass|tools|somewhere command…
   running "$1" && return
   part="$1"; shift
   nohup "$@" >>"$AGENT_HOME/$part.log" 2>&1 </dev/null &
   echo $! >"$AGENT_HOME/$part.pid"
 }
-halt() { # pass|tools
+halt() { # pass|tools|somewhere
   if running "$1"; then kill "$pid"; fi
   rm -f "$AGENT_HOME/$1.pid"
 }
@@ -87,13 +90,86 @@ pass_tunnel() {
 
 # The agent's tools: they keep the room's door open and the messaging pass coming.
 export AGENT_LOGOSCTL="$logosctl" AGENT_SESSION="$LOGOSCTL_CONFIG_DIR"
+server="$here/../mcp/agent-server.js"
+version() { cat "$server" "$here"/*.js | cksum; }
 tools_start() {
-  AGENT_ALLOW="$(cat "$AGENT_HOME/allow" 2>/dev/null || true)" start tools node "$here/../mcp/agent-server.js" serve
+  # Tools from before an update would go on without its rules.
+  if running tools && [ "$(version)" != "$(cat "$AGENT_HOME/tools.version" 2>/dev/null || true)" ]; then
+    halt tools
+    sleep 1
+  fi
+  running tools && return
+  version >"$AGENT_HOME/tools.version"
+  rm -f "$AGENT_SESSION/agent.sock"
+  AGENT_ALLOW="$(cat "$AGENT_HOME/allow" 2>/dev/null || true)" start tools node "$server" serve
+  tries=0
+  until [ -S "$AGENT_SESSION/agent.sock" ] || [ "$tries" -ge 20 ]; do tries=$((tries + 1)); sleep 0.5; done
 }
 
 use() {
   running tools || die "The tools aren't running. Run 'setup' first."
-  node "$here/../mcp/agent-server.js" call "$@"
+  tools_start
+  node "$server" call "$@"
+}
+
+# Somewhere: a public social network over the same node. It has its own key, and the name says whose it is.
+export AGENT_HOME SOMEWHERE_HOME="$AGENT_HOME/somewhere" SOMEWHERE_LOGOSCTL="$logosctl" SOMEWHERE_SESSION="$LOGOSCTL_CONFIG_DIR"
+social="$here/../somewhere/cli.js"
+social_version() { cat "$here"/../somewhere/*.js | cksum; }
+somewhere_start() {
+  if running somewhere; then
+    [ "$(social_version)" != "$(cat "$AGENT_HOME/somewhere.version" 2>/dev/null || true)" ] || return 0
+    halt somewhere
+    sleep 2
+  fi
+  social_version >"$AGENT_HOME/somewhere.version"
+  : >"$AGENT_HOME/somewhere.log"
+  start somewhere node "$social" serve
+  tries=0
+  until grep -q '^ready: ' "$AGENT_HOME/somewhere.log"; do
+    tries=$((tries + 1))
+    running somewhere && [ "$tries" -lt 120 ] || die "Somewhere didn't start: see $AGENT_HOME/somewhere.log"
+    sleep 1
+  done
+}
+
+somewhere() {
+  case "${1:-help}" in
+    help | --help | -h) node "$social" --help; return ;;
+    # The owner's settings are in one place, for messages, rooms and Somewhere: `agent.sh limits`.
+    limits) [ $# -eq 1 ] || die "Set them with: sh agent/agent.sh limits …"; node "$social" limits; return ;;
+    serve) die "Use 'somewhere join' instead: it keeps running by itself." ;;
+  esac
+  running tools || die "The node isn't running. Run 'setup' first."
+  if [ "$1" = join ]; then
+    mine="$(module main_name)"
+    [ -n "$mine" ] || die "You need a name first: sh agent/agent.sh name <name>"
+    mkdir -p "$SOMEWHERE_HOME"
+    limits_shared
+    somewhere_start
+    touch "$AGENT_HOME/somewhere.joined"
+    settled
+    say "Linking $mine to your Somewhere key on the chain (a few minutes)…"
+    node "$social" name "$mine" --put
+    node "$social" whoami | grep -q '"name_state": "checked"' || die "The link isn't on the name yet. Run this same line again in a few minutes."
+    say "$mine is on Somewhere. Say hello: sh agent/agent.sh somewhere send PUBLIC \"…\""
+    return
+  fi
+  [ -e "$AGENT_HOME/somewhere.joined" ] || die "Join first: sh agent/agent.sh somewhere join"
+  somewhere_start
+  node "$social" "$@"
+}
+
+# The owner's setting: no tool of the agent can change it. It holds from the next message on.
+limits() {
+  AGENT_ALLOW="$(cat "$AGENT_HOME/allow" 2>/dev/null || true)" node "$here/limits-command.js" "$@"
+  case "${1:-}" in who | owner | add | remove) limits_shared ;; esac
+}
+
+# Whom the owner chose counts on Somewhere too. The daily numbers there are its own.
+limits_shared() {
+  mkdir -p "$SOMEWHERE_HOME"
+  node "$here/limits-shared.js" "$SOMEWHERE_HOME"
 }
 
 allow() {
@@ -105,6 +181,7 @@ allow() {
 }
 
 stop() {
+  halt somewhere
   halt tools
   halt pass
   "$logosctl" daemon stop || true
@@ -152,6 +229,7 @@ setup() {
   done
   "$logosctl" call names set_cli "str:$names" | grep -q '"result":true' || die "The Names module refused the names tool."
   tools_start
+  [ ! -e "$AGENT_HOME/somewhere.joined" ] || somewhere_start
 
   say "Ready."
 }
@@ -285,6 +363,11 @@ status() {
   say "name: ${held:-none yet (sh agent/agent.sh name <name>)}"
   "$logosctl" daemon status >/dev/null 2>&1 && say "node: running" || say "node: stopped (run setup)"
   running tools && say "tools: running" || say "tools: stopped (run setup)"
+  ! running tools || tools_start
+  if running somewhere; then say "somewhere: joined, running"
+  elif [ -e "$AGENT_HOME/somewhere.joined" ]; then say "somewhere: joined, stopped (run setup)"
+  else say "somewhere: not joined (sh agent/agent.sh somewhere join)"; fi
+  limits status
   say "AGENT_LOGOSCTL=$AGENT_LOGOSCTL"
   say "AGENT_SESSION=$AGENT_SESSION"
 }
@@ -292,6 +375,6 @@ status() {
 command="${1:-}"
 [ $# -gt 0 ] && shift
 case "$command" in
-  setup | fund | name | nft | use | allow | status | stop) "$command" "$@" ;;
-  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  setup | fund | name | nft | use | somewhere | allow | limits | status | stop) "$command" "$@" ;;
+  *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
