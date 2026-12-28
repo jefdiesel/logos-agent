@@ -1,0 +1,11 @@
+{
+  "name": "logos-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lets an AI agent join Logos: test money, an LNS name, an NFT, messages and chatrooms.",
+  "license": "MIT OR Apache-2.0",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test agent/*.test.js" },
+  "dependencies": { "@noble/hashes": "^2.4.0" }
+}
