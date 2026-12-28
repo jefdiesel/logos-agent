@@ -421,9 +421,10 @@ test("the owner's settings: long text is cut, damage lets nobody through, mistak
     assert.equal((await run(w.home, "limits", ...args)).code, 1, args.join(" "));
   }
   assert.equal(readFileSync(file, "utf8"), before);
-  for (const damage of ["{", "null", '{"who":"all"}', '{"total":1e9}', '{"people":["X"]}']) {
+  for (const damage of ["{", "null", "[]", "5", '{"who":"all"}', '{"total":1e9}', '{"people":["X"]}']) {
     writeFileSync(file, damage);
     assert.deepEqual((await w.cli("read")).events, [], damage);
+    assert.match((await w.cli("limits")).problem, /damaged/, damage);
   }
   assert.match((await w.cli("limits")).problem, /damaged/);
   assert.equal((await run(w.home, "limits", "total", "5")).code, 1);

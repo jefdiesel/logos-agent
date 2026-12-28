@@ -44,6 +44,7 @@ const isEntry = (e) => isId(e) || (typeof e === "string" && nameFrom(e) === e);
 function readSettings(home) {
   try {
     const kept = JSON.parse(readFileSync(settingsFile(home), "utf8"));
+    if (!isObject(kept)) throw new Error("not settings");
     const s = Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, kept[key] ?? value]));
     const good = WHO.includes(s.who) && [s.owner, s.people].every((list) => isList(list, MAX_LIST, isEntry))
       && Object.entries(MOST).every(([key, most]) => isCount(s[key]) && s[key] <= most);
