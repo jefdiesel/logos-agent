@@ -50,6 +50,12 @@ if (command === "watch") {
 } else if (method === "send") {
   const hash = "0xsend" + fs.readFileSync(file("calls"), "utf8").match(/"send"/g).length;
   answer({ error: null, success: true, value: hash });
+} else if (method === "storeQuery") {
+  const [query, store] = process.argv.slice(7).map((a) => a.replace(/^(str|json):/, ""));
+  const pages = JSON.parse(fs.readFileSync(file("stores"), "utf8"))[store];
+  const at = Number(JSON.parse(query).paginationCursor ?? 0);
+  if (!pages) answer({ error: "no such peer", success: false, value: null });
+  else answer({ error: null, success: true, value: JSON.stringify({ statusCode: 200, messages: pages[at], ...(pages[at + 1] && { paginationCursor: String(at + 1) }) }) });
 } else answer({ error: null, success: true, value: method === "getConnectionStatus" ? "Connected" : null });
 `;
 
@@ -60,7 +66,7 @@ async function node(t, options = {}) {
   writeFileSync(join(session, "events"), "");
   const errors = [];
   const n = {
-    errors,
+    errors, session,
     open: () => openNet({ logosctl, session, settleMs: 200, retryMs: 20, onError: (e) => errors.push(e.message), ...options }),
     calls: (method) => readFileSync(join(session, "calls"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((c) => c[1] === method || c[0] === method),
     set: (name) => writeFileSync(join(session, name), ""),
@@ -372,4 +378,31 @@ test("events travel padded and arrive as they were", async () => {
   beyond.writeUInt32LE(0xffffffff, 4);
   assert.equal(decode(unpadded(beyond)), null);
   assert.deepEqual(unpadded(Buffer.from([1, 2, 0])), Buffer.from([1, 2, 0]));
+});
+
+const HOUR = 3_600_000;
+/** A message as a store gives it. */
+const stored = (hash, address, bytes, hoursAgo = 0) => ({
+  messageHash: hash, message: { contentTopic: topic(address), payload: Buffer.from(bytes).toString("base64"), timestamp: (Date.now() - hoursAgo * HOUR) * 1e6 },
+});
+
+test("earlier messages come from two stores, page after page, each once; a store that is away is passed over", async (t) => {
+  const n = await node(t, { stores: ["a", "gone", "b"] });
+  // 0xfb and 0xff give the "+" and "/" of base64.
+  const pages = [[stored("1", ANN, [0xfb, 0xff]), stored("2", BOB, [2])], [stored("3", ANN, [3])]];
+  writeFileSync(join(n.session, "stores"), JSON.stringify({ a: pages, b: [[stored("3", ANN, [3]), stored("4", ANN, [4])]] }));
+  const past = await n.net.past(ANN);
+  assert.deepEqual(past.map((b) => b.toString("hex")).sort(), ["03", "04", "fbff"]);
+  const asked = n.calls("storeQuery").map((c) => JSON.parse(c[2].slice(4)));
+  assert.ok(asked.every((q) => q.contentTopics[0] === topic(ANN) && q.paginationForward === false));
+});
+
+test("earlier messages are asked for no further back than wanted, and an empty network says so", async (t) => {
+  const n = await node(t, { stores: ["a"] });
+  writeFileSync(join(n.session, "stores"), JSON.stringify({ a: [[stored("1", ANN, [1], 30)], [stored("2", ANN, [2], 40)]] }));
+  assert.equal((await n.net.past(ANN, { since: Date.now() - 25 * HOUR })).length, 1);
+  assert.equal((await n.net.past(ANN, { pages: 1 })).length, 1);
+  assert.equal((await n.net.past(ANN)).length, 2);
+  writeFileSync(join(n.session, "stores"), "{}");
+  await assert.rejects(n.net.past(ANN), /no earlier messages/);
 });

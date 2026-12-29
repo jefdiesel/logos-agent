@@ -87,6 +87,10 @@ Node's Ed25519 accepts. Only a sender who makes such signatures on purpose is af
 - `net.js`: `openNet({logosctl, session})` → `{subscribe(address), unsubscribe(address), publish(address, bytes), onMessage(fn), close()}`;
   all but `onMessage` are async; `fn(bytes, address)`. `memoryNet({drop=0, seed=1})` → `{join()}`, each `join()` the same five
   methods on one shared in-memory network, a publisher also hearing its own messages, asynchronously.
+- `net.js` also has `past(address, {since, pages})`: what two of the network's store nodes kept, without repeats.
+- `rooms.js`: open rooms, in the app's format. `await Rooms.open({net, peer, file, now})`: `look(host)`, `listed(host)`, `enter(listing, name)`,
+  `leave(topic)`, `say(topic, text, parent)`, `drop(id)`, `events(topic)`, `find(id)`, `on(fn)`, `catchUp()`. Nothing said in a room, nor its id,
+  goes to any other topic, so there are no ACKs and no GETs for it. Fixed numbers from the app: `rooms-vector.json`.
 - `peer.js`: `class Peer` made by `await Peer.open({net, keys, file, now})`: `nop(to)`, `send({to, parent, text})`, `sub(address)`,
   `unsub(address)`, `get(id, {from, timeoutMs})` → the event or `null`, `drop(id)`, `on(fn)` (each new shown event), `events({last, address})`,
   `followers()`, `following()`, `delivered(id)`, `alive()`, `mute(address)`, `close()`. Sending ones resolve to the id. Kept in `file` (0600, whole-file replace).

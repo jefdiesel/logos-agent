@@ -45,8 +45,8 @@ const HEADER = 176;
 const SAVE_EVERY_MS = 1000;
 
 /**
- * What a SEND's text is, by the agreements in the app's APP.md: "post", "like", "repost", "profile" (with
- * `name`), or "note" for one this version doesn't know, which nobody needs to see.
+ * What a SEND's text is, by the agreements in the app's APP.md: "post", "like", "repost", "profile" or
+ * "here" (with `name`), or "note" for one this version doesn't know, which nobody needs to see.
  */
 export function kindOf({ text, parent }) {
   if (!text?.trimStart().startsWith("{")) return { kind: "post" };
@@ -58,7 +58,7 @@ export function kindOf({ text, parent }) {
   }
   if (!Object.hasOwn(said, "somewhere")) return { kind: "post" };
   const kind = said.somewhere;
-  if (kind === "profile" && nameFrom(said.name)) return { kind, name: nameFrom(said.name) };
+  if (["profile", "here"].includes(kind) && nameFrom(said.name)) return { kind, name: nameFrom(said.name) };
   return { kind: ["like", "repost"].includes(kind) && parent !== NO_PARENT ? kind : "note" };
 }
 
@@ -276,6 +276,20 @@ export class Peer {
     await this.#save();
   }
 
+  isMuted(address) {
+    return this.#muted.has(address);
+  }
+
+  /** A signed event that goes out some other way than from here: in a room. */
+  sign(fields) {
+    return this.#make(fields);
+  }
+
+  /** The name said in a public event heard late, or in a room (a `here`), counts as claimed too. */
+  learn(event) {
+    if (event.from !== this.address && !this.#muted.has(event.from)) this.#claimed(event);
+  }
+
   /** Calls `fn` with each new event from someone else. Returns a function that stops it. */
   on(fn) {
     this.#listeners.add(fn);
@@ -370,7 +384,7 @@ export class Peer {
   #claimed(event) {
     const { from, at } = event;
     const { kind, name } = kindOf(event);
-    if (kind !== "profile" || at > this.#now() + CLOCK_OFF_MS || this.#claims.get(from)?.at >= at) return;
+    if (!["profile", "here"].includes(kind) || at > this.#now() + CLOCK_OFF_MS || this.#claims.get(from)?.at >= at) return;
     if (this.#claims.size >= MAX_CLAIMS && !this.#claims.has(from)) {
       const oldest = [...this.#claims.keys()].find((address) => !this.#following.has(address));
       if (!oldest) return;

@@ -1,4 +1,4 @@
-// A tiny in-memory network with the five methods of net.js, for the tests of the peer and the CLI.
+// A tiny in-memory network with the methods of net.js, for the tests of the peer and the CLI.
 // It also remembers everything published, so that a test can count messages and play them back.
 
 export function standInNet() {
@@ -34,6 +34,7 @@ export function standInNet() {
             busy -= 1;
           });
         },
+        past: async (topic) => published.filter((one) => one.topic === topic).map((one) => Buffer.from(one.bytes)),
         onMessage: (fn) => void listeners.push(fn),
         close: async () => void joined.delete(me),
       };

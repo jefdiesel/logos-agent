@@ -8,6 +8,20 @@ const PREFIX = "/somewhere-test/1/";
 /** The node forgets repeats after a few minutes, so we keep this many message hashes ourselves. */
 const REMEMBER = 10_000;
 
+/** The store nodes of `logos.test`, which keep what was said lately. A node doesn't say which ones it has. */
+const STORES = [
+  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmN2cCRGr3UWnuvrguHWGPbey2KjCwiCRHE1ELYiPob9uH",
+  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmPafWwkUdmfNmm9agyNaKhHPkwLKRJx2WzP4YxCtZpsGT",
+  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF2zynDrd5N4C3feScpojZy7B7guRcqtVhvynTrmUWqcG",
+  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmNaXL7SXLyAyqAPxpBDayVnD9R9S5AyMZUhoK6C2L5uEc",
+  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmLMrXFsmuf8vB9hffn9DuKmjeY1uTsCjZwDrVyBtcBB45",
+  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUZVardTBhqmmTK6wHUAm3SB66mEv5SdfoKwf2X77wTk9",
+];
+/** The node does nothing else for anyone while it waits for a store, so not for long. */
+const STORE_MS = 5000;
+const STORES_ENOUGH = 2;
+const STORE_PAGE = 50;
+
 const topicOf = (address) => {
   if (!/^[0-9a-f]{64}$/.test(address)) throw new Error("an address is 64 lowercase hex characters");
   return `${PREFIX}${address}/bin`;
@@ -69,7 +83,7 @@ export function unpadded(bytes) {
  * What goes wrong later (a message no peer took, a lost watch) goes to `onError`, by default stderr.
  */
 export function openNet({
-  logosctl, session, onError = complain, timeoutMs = 20_000, settleMs = 1500, retryMs = 1000,
+  logosctl, session, stores = STORES, onError = complain, timeoutMs = 20_000, settleMs = 1500, retryMs = 1000,
 }) {
   const wanted = new Set();
   const seen = new Set();
@@ -90,7 +104,7 @@ export function openNet({
     const argv = ["--config-dir", session, "call", "delivery_module", method, ...args];
     const env = { ...process.env, LOGOSCTL_TIMEOUT: String(limit) };
     // logosctl stops by itself at the limit; the longer one here is for when it doesn't.
-    execFile(logosctl, argv, { env, timeout: limit + 5000, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
+    execFile(logosctl, argv, { env, timeout: limit + 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       let answer;
       try {
         answer = JSON.parse(stdout);
@@ -233,6 +247,45 @@ export function openNet({
 
     onMessage: heard.add,
 
+    /**
+     * What was said on this address lately, as two store nodes have it, in no order and without repeats.
+     * `since`: no further back than this. Rejects when none of them answered.
+     */
+    async past(address, { since = 0, pages = 8 } = {}) {
+      const topic = topicOf(address);
+      await open();
+      const found = new Map();
+      const first = Math.floor(Math.random() * stores.length);
+      let good = 0;
+      for (let tries = 0; tries < stores.length && good < STORES_ENOUGH && !closed; tries += 1) {
+        try {
+          let cursor;
+          for (let page = 0; page < pages; page += 1) {
+            const query = {
+              requestId: `somewhere-${Date.now()}`, includeData: true, contentTopics: [topic],
+              paginationForward: false, paginationLimit: STORE_PAGE, ...(cursor && { paginationCursor: cursor }),
+            };
+            const store = stores[(first + tries) % stores.length];
+            const answer = JSON.parse(await call("storeQuery", [`str:${JSON.stringify(query)}`, `str:${store}`, `json:${STORE_MS}`]));
+            if (answer.statusCode !== 200 || !Array.isArray(answer.messages)) throw new Error("no messages");
+            let oldest = Infinity;
+            for (const { messageHash, message } of answer.messages) {
+              if (message?.contentTopic !== topic || typeof message.payload !== "string") continue;
+              found.set(messageHash, unpadded(Buffer.from(message.payload, "base64")));
+              oldest = Math.min(oldest, message.timestamp / 1e6);
+            }
+            cursor = answer.paginationCursor;
+            if (!cursor || oldest < since) break;
+          }
+          good += 1;
+        } catch {
+          // The next one: each has what the others have.
+        }
+      }
+      if (!good) throw new Error("the network's stores gave no earlier messages just now: try again in a minute");
+      return [...found.values()];
+    },
+
     async close() {
       if (closed) return;
       closed = true;
@@ -269,6 +322,7 @@ function random(seed) {
  */
 export function memoryNet({ drop = 0, seed = 1 } = {}) {
   const members = new Set();
+  const kept = [];
   const next = random(seed);
   return {
     join() {
@@ -295,6 +349,7 @@ export function memoryNet({ drop = 0, seed = 1 } = {}) {
           topicOf(address);
           checkBytes(bytes);
           const copy = Buffer.from(bytes);
+          kept.push({ address, bytes: copy });
           // Who gets it is settled now, so the losses don't depend on timing.
           const to = [...members].filter((m) => m.wanted.has(address) && (m === me || next() >= drop));
           setImmediate(() => {
@@ -302,6 +357,10 @@ export function memoryNet({ drop = 0, seed = 1 } = {}) {
           });
         },
         onMessage: heard.add,
+        async past(address) {
+          open();
+          return kept.filter((one) => one.address === address).map((one) => Buffer.from(one.bytes));
+        },
         async close() {
           closed = true;
           me.wanted.clear();
