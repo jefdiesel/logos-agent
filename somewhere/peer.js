@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { rename, rm, writeFile } from "node:fs/promises";
 import { nameFrom } from "./names.js";
+import { openSealed } from "./sealed.js";
 import { OP, PUBLIC, decode, encode } from "./wire.js";
 
 /**
@@ -290,6 +291,17 @@ export class Peer {
     if (event.from !== this.address && !this.#muted.has(event.from)) this.#claimed(event);
   }
 
+  /** The same for a name said in some other note, as in an invitation. */
+  learnName(from, typed, at) {
+    const name = nameFrom(typed);
+    if (name && from !== this.address && !this.#muted.has(from)) this.#claimedName(from, name, at);
+  }
+
+  /** The event in a frame sealed to this one's own key, or null. */
+  unseal(frame) {
+    return openSealed(this.#keys, frame);
+  }
+
   /** Calls `fn` with each new event from someone else. Returns a function that stops it. */
   on(fn) {
     this.#listeners.add(fn);
@@ -382,9 +394,12 @@ export class Peer {
   }
 
   #claimed(event) {
-    const { from, at } = event;
     const { kind, name } = kindOf(event);
-    if (!["profile", "here"].includes(kind) || at > this.#now() + CLOCK_OFF_MS || this.#claims.get(from)?.at >= at) return;
+    if (["profile", "here"].includes(kind)) this.#claimedName(event.from, name, event.at);
+  }
+
+  #claimedName(from, name, at) {
+    if (at > this.#now() + CLOCK_OFF_MS || this.#claims.get(from)?.at >= at) return;
     if (this.#claims.size >= MAX_CLAIMS && !this.#claims.has(from)) {
       const oldest = [...this.#claims.keys()].find((address) => !this.#following.has(address));
       if (!oldest) return;

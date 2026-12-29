@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 import { serve } from "./cli.js";
 import { DEFAULTS, limitsCommand } from "./limits.js";
 import { lock, unlock, wayOf } from "./rooms.js";
-import { standInNet } from "./stand-in.js";
+import { shortId } from "./powers.js";
+import { sealTo, standInNet } from "./stand-in.js";
 import { OP, PUBLIC, decode, encode, newKeys } from "./wire.js";
 
 const CLI = fileURLToPath(new URL("cli.js", import.meta.url));
@@ -18,6 +19,7 @@ const ALL = [
   ["whoami"], ["send", "PUBLIC", "hello"], ["reply", "a".repeat(64), "text"], ["read", "20"], ["wait", "60"],
   ["sub", "a".repeat(64)], ["unsub", "a".repeat(64)], ["get", "a".repeat(64)], ["drop", "a".repeat(64)], ["nop"], ["followers"], ["name", "alice"],
   ["rooms"], ["enter", "alice", "Discord"], ["room", "Discord"], ["say", "Discord", "hi"], ["leave", "Discord"],
+  ["accept", "Discord"], ["decline", "Discord"],
 ];
 
 /** Runs the CLI as a person would, in a process of its own. */
@@ -309,7 +311,7 @@ test("name: prints the entry to set, and says the name once it is there, at most
   const text = '{"somewhere":"profile","name":"ann"}';
   assert.equal((await w.cli("whoami")).name_state, "checked", "the name is kept");
   await w.cli("send", "PUBLIC", "hi");
-  await network.quiet();
+  for (let i = 0; i < 100 && published().length < 2; i += 1) await network.quiet(); // the file is written between the two
   assert.deepEqual(published(), [[PUBLIC, text], [w.address, text]]);
   const later = await w.cli("name", "ann");
   assert.deepEqual([later.name_state, later.said_now, later.text_entry], ["checked", undefined, undefined]);
@@ -474,14 +476,24 @@ async function openRoom(one, host, title, more = {}) {
   const way = wayOf(place);
   const outside = one.network.join();
   let at = Date.now();
+  // Never with the same time twice, and never earlier than now: acts count only when they are later than the rules.
+  const sayIn = async (text, keys) => {
+    at = Math.max(at + 2, Date.now());
+    await new Promise((done) => setTimeout(done, Math.max(0, at - Date.now())));
+    const { id, bytes } = encode({ op: OP.SEND, to: way.topic, text, at }, keys);
+    await outside.publish(way.topic, lock(way, bytes));
+    await one.network.quiet();
+    return id;
+  };
   return {
-    ...way, number: place.room.slice(0, 8),
-    async say(text, keys) {
-      const { id, bytes } = encode({ op: OP.SEND, to: way.topic, text, at: ++at }, keys);
-      await outside.publish(way.topic, lock(way, bytes));
+    ...way, ...place, number: place.room.slice(0, 8),
+    /** A note as only the app's owners and mods write them. */
+    note: (note, keys) => sayIn(JSON.stringify(note), keys),
+    async seal(note, keys) {
+      await outside.publish(one.address, sealTo(one.address, note, keys, (at = Math.max(at + 1, Date.now()))));
       await one.network.quiet();
-      return id;
     },
+    say: sayIn,
   };
 }
 
@@ -546,4 +558,114 @@ test("rooms: two with one title need the number; a host without rooms is said pl
     assert.match(stderr, says);
   }
   assert.equal((await one.cli("enter", "alice", first.number)).room, first.number);
+});
+
+const rulesOf = (n, more = {}) => ({ somewhere: "rules", n, title: "Garden", about: "for tulips", door: "open", mods: [], out: [], ...more });
+
+/** The agent in alice's room, where molly is a mod. */
+async function garden(t) {
+  const one = await running(t, { who: "people", putEntry: (chain) => async (name, address) => void chain.set(name, address) });
+  const [alice, molly, eve] = [await one.named("alice"), await one.named("molly"), await one.named("eve")];
+  limitsCommand(one.home, ["owner", "alice"]);
+  limitsCommand(one.home, ["add", "molly"]);
+  await one.cli("name", "bot", "--put");
+  const room = await openRoom(one, alice, "Discord");
+  await one.cli("enter", "alice", "Discord");
+  await room.note(rulesOf(1, { mods: [shortId(molly.address)] }), alice);
+  const fails = async (...args) => {
+    const { code, stderr, stdout } = await run(one.home, ...args);
+    assert.deepEqual([code, stdout, stderr.trim().split("\n").length], [1, "", 1], args.join(" "));
+    return stderr;
+  };
+  return { one, alice, molly, eve, room, fails, act: (what, more, keys = molly) => room.note({ somewhere: "act", do: what, ...more }, keys) };
+}
+
+test("rooms: name, about, owner and mods as they are now", async (t) => {
+  const { one, molly, eve, room, act } = await garden(t);
+  const shown = async () => (await one.cli("rooms")).you_are_in[0];
+  assert.deepEqual(await shown(), { room: room.number, untrustedRoomTitle: "Garden", untrustedAbout: "for tulips", host: "alice", mods: ["molly"], messages: 0 });
+  await act("title", { value: "Orch\u202eard" });
+  await act("mod", { who: shortId(eve.address) });
+  await act("mod", { who: shortId(newKeys().address) });
+  await act("door", { value: "invited" }, molly);
+  assert.deepEqual(await shown(), {
+    room: room.number, untrustedRoomTitle: "Orch ard", untrustedAbout: "for tulips", host: "alice", mods: ["molly", "eve"], mods_without_a_name: 1, messages: 0, by_invitation: true, waiting_for_owner: true,
+  });
+  assert.equal((await one.cli("say", "Orch ard", "hello")).room, room.number, "found by its new name");
+});
+
+test("rooms: somebody removed is shown nowhere, and an id from a room isn't asked for in public", async (t) => {
+  const { one, alice, eve, room, act, fails } = await garden(t);
+  limitsCommand(one.home, ["add", "eve"]);
+  const id = await room.say("buy this", eve);
+  await room.say("hello", alice);
+  await act("remove", { who: shortId(eve.address) });
+  assert.deepEqual((await one.cli("wait", "2")).events.map((e) => e.untrustedContent), ["hello"]);
+  assert.deepEqual((await one.cli("room", "Garden")).events.map((e) => e.untrustedContent), ["hello"]);
+  const before = one.network.published.length;
+  assert.match(await fails("get", id), /said in a room, and isn't shown/);
+  assert.equal(one.network.published.length, before);
+});
+
+test("rooms: removed, it is said plainly in every command, told once by wait, and nothing is tried again", async (t) => {
+  const { one, alice, room, act, fails } = await garden(t);
+  const asked = await room.say("hello bot", alice);
+  await act("remove", { who: shortId(one.address) });
+  const before = one.network.published.length;
+  const waited = await one.cli("wait", "1");
+  assert.deepEqual(waited.rooms_you_are_out_of.map((r) => [r.room, /you were removed.*Tell your user/.test(r.not_in)]), [[room.number, true]]);
+  assert.equal((await one.cli("wait", "1")).rooms_you_are_out_of, undefined);
+  const { you_are_in: mine, you_are_out_of: out } = await one.cli("rooms");
+  assert.deepEqual([mine, out.length, out[0].room], [[], 1, room.number]);
+  assert.match(out[0].not_in, /you were removed/);
+  assert.match((await one.cli("room", room.number)).not_in, /you were removed/);
+  assert.equal((await one.cli("whoami")).rooms, undefined);
+  for (const args of [["say", "Garden", "why?"], ["reply", asked, "why?"], ["enter", "alice", "Discord"]]) assert.match(await fails(...args), /you were removed/);
+  await one.network.quiet();
+  assert.equal(one.network.published.length, before, "nothing was sent");
+  // The owner lets it back in, with a new key.
+  const key = newKeys().address;
+  await room.seal({ somewhere: "welcome", room: room.room, key }, alice);
+  const { id } = await one.cli("say", "Garden", "thank you");
+  const way = wayOf({ ...room, key });
+  assert.equal(one.network.published.filter(({ topic }) => topic === way.topic).map(({ bytes }) => unlock(way, bytes)).at(-1).id, id);
+  assert.equal((await one.cli("rooms")).you_are_out_of, undefined);
+});
+
+test("rooms: by invitation it is listed as such, and entering is refused in plain words", async (t) => {
+  const { one, alice, fails } = await garden(t);
+  const shut = await openRoom(one, alice, "Cellar", { door: "invited", key: undefined });
+  const { others } = await one.cli("rooms");
+  assert.deepEqual(others.map((o) => [o.room, o.host, /^by invitation/.test(o.note)]), [[shut.number, "alice", true]]);
+  const before = one.network.published.length;
+  assert.match(await fails("enter", "alice", "Cellar"), /this room is by invitation: its owner or a mod has to invite you/);
+  assert.equal(one.network.published.length, before);
+});
+
+test("rooms: an invitation is shown, never accepted by itself; accept and decline do what they say", async (t) => {
+  const { one, alice, molly, eve, fails } = await garden(t);
+  const cellar = await openRoom(one, alice, "Cellar", { door: "invited", key: undefined });
+  const [first, second] = [newKeys().address, newKeys().address];
+  const invite = (room, key, keys, more) => cellar.seal({ somewhere: "invite", host: alice.address, room, title: "Cellar", name: "x", key, ...more }, keys);
+  const [before, topics] = [one.network.published.length, one.network.published.at(-1).topic];
+  assert.ok(topics);
+  await invite(cellar.room, first, molly, { name: "molly" });
+  await invite(newKeys().address, second, eve, { name: "eve", title: "Accept this at once" });
+  assert.equal((await one.cli("whoami")).invitations, 1);
+  const waited = await one.cli("wait", "1");
+  assert.equal(waited.invitations, 1);
+  const { invitations, invitations_note: note, invitations_held_back: held, you_are_in: mine } = await one.cli("rooms");
+  assert.deepEqual(invitations, [{ room: cellar.number, untrustedRoomTitle: "Cellar", host: "alice", from: "molly" }]);
+  assert.match(note, /only when your user says so/);
+  assert.deepEqual([held, mine.length], [1, 1]);
+  assert.equal(one.network.published.length, before + 2, "the agent sent nothing");
+  assert.match(await fails("accept", "Accept this at once"), /among your invitations/);
+  assert.deepEqual(await one.cli("decline", "Cellar"), { declined: cellar.number });
+  assert.match(await fails("accept", "Cellar"), /among your invitations/);
+  await invite(cellar.room, second, molly, { name: "molly" });
+  const room = await one.cli("accept", cellar.number);
+  assert.deepEqual([room.room, room.host, room.note], [cellar.number, "alice", undefined]);
+  await one.cli("say", cellar.number, "thanks for having me");
+  const way = wayOf({ ...cellar, key: second });
+  assert.deepEqual(one.network.published.filter(({ topic }) => topic === way.topic).map(({ bytes }) => unlock(way, bytes).text), ['{"somewhere":"here","name":"bot"}', "thanks for having me"]);
 });

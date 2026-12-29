@@ -122,6 +122,10 @@ somewhere_start() {
     halt somewhere
     sleep 2
   fi
+  # Since the node's last start nothing may have used messages yet, and then its network part still sleeps.
+  # Asking for the status wakes it, and it is connected some seconds later.
+  tries=0
+  until module msg_status 2>/dev/null | grep -Eq '"?connection"?: *"?Connected' || [ "$tries" -ge 60 ]; do tries=$((tries + 1)); sleep 1; done
   social_version >"$AGENT_HOME/somewhere.version"
   : >"$AGENT_HOME/somewhere.log"
   start somewhere node "$social" serve
